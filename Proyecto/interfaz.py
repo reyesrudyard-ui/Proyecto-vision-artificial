@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Interfaz (Tkinter) para probar el modelo de vasos retinianos con imagenes nuevas.
 
 Uso:
@@ -6,7 +5,7 @@ Uso:
   python interfaz.py --model "C:\\ruta\\resultados_unet\\best.pt" --size 512
 
 Flujo: "Elegir imagen" -> se muestra la original y la mascara predicha.
-       "Cargar mascara real" (opcional) -> muestra la mascara real y las metricas.
+       Metricas globales de FIVES o DRIVE y densidad de la imagen actual.
 Todo corre en local; no usa internet.
 """
 import argparse
@@ -25,12 +24,12 @@ from tkinter import filedialog, messagebox
 
 import torch
 
-from retina_unet import MEAN, STD, binary_metrics, build_model, preprocess_image, read_mask
+from retina_unet import MEAN, STD, build_model, preprocess_image
 
-IMG_TYPES = [("Imagenes", "*.png *.jpg *.jpeg *.tif *.tiff *.bmp"), ("Todos", "*.*")]
+IMG_TYPES = [("Imagenes", "*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.gif"), ("Todos", "*.*")]
 PT_TYPES = [("Pesos", "*.pt *.pth"), ("Todos", "*.*")]
-METRICS = [("dice", "Dice"), ("iou", "IoU"), ("accuracy", "Exactitud"),
-           ("precision", "Precision"), ("sensitivity", "Sensibilidad")]
+METRICS = [("accuracy", "Accuracy"), ("precision", "Precision"), ("iou", "IoU"),
+           ("recall", "Recall"), ("vascular_density", "Densidad vascular")]
 
 # Paleta: fondo oscuro con acentos de neon
 BG = "#070b14"
@@ -77,6 +76,33 @@ def model_size(ckpt: Path, default: int = 512) -> int:
         except (KeyError, ValueError, json.JSONDecodeError):
             pass
     return default
+
+
+def file_sha256(path):
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_global_confusion(ckpt):
+    try:
+        data = json.loads((ckpt.parent / "confusion_matrix.json").read_text(encoding="utf-8"))
+        cm = np.asarray(data["matrix"], dtype=np.int64)
+        if cm.shape == (2, 2) and np.all(cm >= 0) and cm.sum() > 0 and data["model_sha256"] == file_sha256(ckpt) and data["threshold"] == 0.5:
+            return cm, data
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None, {}
+
+
+def load_global_metrics(ckpt):
+    cm, data = load_global_confusion(ckpt)
+    if cm is None:
+        return {}
+    tn, fp, fn, tp = map(int, cm.ravel())
+    return {"accuracy": (tp + tn) / (tn + fp + fn + tp),
+            "precision": tp / (tp + fp) if tp + fp else 0.0,
+            "recall": tp / (tp + fn) if tp + fn else 0.0,
+            "iou": tp / (tp + fp + fn) if tp + fp + fn else 1.0}
 
 
 @torch.no_grad()
@@ -164,11 +190,13 @@ class App:
         self.root, self.device, self.size = root, device, size
         self.model = load_model(ckpt, device)
         self.ckpt = ckpt
+        self.global_metrics = load_global_metrics(ckpt)
+        _, self.global_confusion_info = load_global_confusion(ckpt)
+        if self.global_confusion_info.get("size") != self.size:
+            self.global_metrics = {}
         self.bgr = None        # imagen cargada
         self.image_path = None
         self.prob = None       # probabilidad predicha
-        self.gt = None         # mascara real (opcional)
-        self.gt_path = None
         self._busy = False     # hay una prediccion en curso
         self._worker = None
         self._result = {}
@@ -195,19 +223,18 @@ class App:
         bar = tk.Frame(root, bg=BG, padx=20)
         bar.pack(fill="x")
         self.btn_img = NeonButton(bar, "Elegir imagen", self.pick_image)
-        self.btn_gt = NeonButton(bar, "Cargar mascara real", self.pick_gt, accent=MAGENTA)
-        self.btn_clear = NeonButton(bar, "Quitar mascara", self.clear_gt, accent=MAGENTA)
         self.btn_model = NeonButton(bar, "Cambiar modelo", self.pick_model, accent=MUTED)
-        for b in (self.btn_img, self.btn_gt, self.btn_clear):
+        self.btn_cm = NeonButton(bar, "Matriz de confusion", self.show_confusion)
+        for b in (self.btn_img, self.btn_cm):
             b.pack(side="left", padx=(0, 10))
         self.btn_model.pack(side="right")
-        self._buttons = [self.btn_img, self.btn_gt, self.btn_clear, self.btn_model]
+        self._buttons = [self.btn_img, self.btn_model, self.btn_cm]
 
         # Paneles de imagen
         row = tk.Frame(root, bg=BG, padx=20, pady=14)
         row.pack()
         self.panels = []
-        for title in ("Original", "Prediccion", "Mascara real"):
+        for title in ("Original", "Prediccion"):
             p = Panel(row, title)
             p.pack(side="left", padx=8)
             self.panels.append(p)
@@ -241,8 +268,17 @@ class App:
     def _set_status(self, text: str):
         self.status.config(text=text)
 
+    def _dataset_name(self):
+        return self.global_confusion_info.get("dataset") or {"resultados_unet": "FIVES", "resultados_drive_ft": "DRIVE"}.get(self.ckpt.parent.name, self.ckpt.parent.name)
+
+    def _evaluation_name(self):
+        return {"test": "prueba", "validation": "validacion"}.get(self.global_confusion_info.get("evaluation"), "evaluacion")
+
+    def _evaluation_script(self):
+        return {"FIVES": "evaluar_fives.py", "DRIVE": "evaluar_drive.py"}.get(self._dataset_name(), "el script de evaluacion correspondiente")
+
     def _set_model_label(self):
-        self.model_label.config(text=f"MODELO  {self.ckpt.name}\nENTRADA  {self.size} px")
+        self.model_label.config(text=f"MODELO  {self._dataset_name()}\nENTRADA  {self.size} px")
 
     def _set_buttons(self, enabled: bool):
         for b in self._buttons:
@@ -261,9 +297,17 @@ class App:
         self.root.update_idletasks()
         self.model = load_model(ckpt, self.device)
         self.ckpt, self.size = ckpt, model_size(ckpt, self.size)
+        self.global_metrics = load_global_metrics(ckpt)
+        _, self.global_confusion_info = load_global_confusion(ckpt)
+        if self.global_confusion_info.get("size") != self.size:
+            self.global_metrics = {}
         self._set_model_label()
         self._set_status("Modelo cargado.")
-        self.refresh()
+        if self.bgr is not None:
+            self.prob = None
+            self._start_predict(self.image_path)
+        else:
+            self.refresh()
 
     def pick_image(self):
         if self._busy:
@@ -278,7 +322,6 @@ class App:
             messagebox.showerror("Error", f"No se pudo leer la imagen:\n{path}")
             return
         self.bgr, self.image_path = bgr, path
-        self.gt, self.gt_path = None, None   # una imagen nueva descarta la mascara anterior
         self.prob = None
         self._start_predict(path)
 
@@ -316,37 +359,66 @@ class App:
             messagebox.showerror("Error", f"No se pudo segmentar la imagen:\n{self._result['error']}")
             return
         self.prob = self._result["prob"]
-        if self.gt is not None:
-            self._set_status(f"Listo: {path.name}. Metricas calculadas con la mascara real.")
-        else:
-            self._set_status(f"Listo: {path.name}. Puedes cargar la mascara real para ver metricas.")
         self.refresh()
 
-    def pick_gt(self):
-        if self.bgr is None:
-            messagebox.showinfo("Primero", "Primero elige una imagen.")
+    def show_confusion(self):
+        if self._busy or self.prob is None:
+            messagebox.showinfo("Matriz de confusion", "Primero realiza una prediccion.")
             return
-        path = filedialog.askopenfilename(title="Elige la mascara real", filetypes=IMG_TYPES)
-        if path:
-            self.open_gt(Path(path))
+        cm, data = load_global_confusion(self.ckpt)
+        if cm is None or data.get("size") != self.size:
+            messagebox.showinfo("Matriz de confusion", f"Ejecuta {self._evaluation_script()} con este modelo y tamano.")
+            return
+        title = f"Matriz global de {self._evaluation_name()} {self._dataset_name()} ({data['n_images']} imagenes)"
+        print("Matriz de confusion (filas reales, columnas predichas):", flush=True)
+        print(cm, flush=True)
 
-    def open_gt(self, path: Path):
-        if self.bgr is None:
-            messagebox.showinfo("Primero", "Primero elige una imagen.")
-            return
         try:
-            self.gt = read_mask(path, self.bgr.shape[:2])
-        except IOError as e:
-            messagebox.showerror("Error", str(e))
+            from matplotlib.figure import Figure
+            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        except ImportError:
+            messagebox.showerror("Dependencia", "Instala matplotlib: python -m pip install matplotlib")
             return
-        self.gt_path = path
-        self._set_status(f"Mascara real: {path.name}")
-        self.refresh()
 
-    def clear_gt(self):
-        self.gt, self.gt_path = None, None
-        self._set_status("Mascara real quitada.")
-        self.refresh()
+        win = tk.Toplevel(self.root)
+        win.title("Matriz de confusion")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        fig = Figure(figsize=(6, 5), dpi=100)
+        ax = fig.add_subplot(111)
+        im = ax.imshow(cm, cmap="Blues")
+        ax.set_xticks([0, 1], labels=["Fondo", "Vaso"])
+        ax.set_yticks([0, 1], labels=["Fondo", "Vaso"])
+        ax.set_xlabel("Prediccion")
+        ax.set_ylabel("Clase real")
+        ax.set_title(title)
+        for i in range(2):
+            for j in range(2):
+                tag = [["TN", "FP"], ["FN", "TP"]][i][j]
+                ax.text(j, i, f"{tag}\n{cm[i, j]:,}", ha="center", va="center",
+                        color="white" if cm[i, j] > cm.max() / 2 else "black")
+        fig.colorbar(im, ax=ax)
+        fig.tight_layout()
+        canvas = FigureCanvasTkAgg(fig, master=win)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        def save():
+            path = filedialog.asksaveasfilename(parent=win, title="Guardar matriz",
+                defaultextension=".png", filetypes=[("Imagen PNG", "*.png")],
+                initialfile="matriz_confusion.png")
+            if path:
+                try:
+                    fig.savefig(path, dpi=300, bbox_inches="tight")
+                    messagebox.showinfo("Guardado", f"Matriz guardada en:\n{path}", parent=win)
+                except (OSError, ValueError) as e:
+                    messagebox.showerror("Error", str(e), parent=win)
+
+        bar = tk.Frame(win, bg=BG, pady=10)
+        bar.pack(fill="x")
+        NeonButton(bar, "Guardar PNG", save).pack(side="left", padx=12)
+        NeonButton(bar, "Cerrar", win.destroy).pack(side="right", padx=12)
+        win.lift()
 
     # ------------------------------------------------------------------ dibujo
     def refresh(self):
@@ -364,14 +436,14 @@ class App:
         else:
             self.panels[1].show(None, "Procesando..." if self._busy else "")
 
-        if self.gt is not None:
-            self.panels[2].show(to_photo((self.gt * 255).astype(np.uint8)))
-        else:
-            self.panels[2].show(None, "Sin mascara real")
-
-        if self.gt is not None and self.prob is not None:
-            m = binary_metrics(self.prob > 0.5, self.gt)
+        if self.prob is not None:
+            m = dict(self.global_metrics)
+            m["vascular_density"] = float(np.mean(pred))
             self._set_metrics(m)
+            if self.global_metrics:
+                self._set_status(f"Metricas globales de {self._evaluation_name()} {self._dataset_name()} | Densidad de la imagen actual")
+            else:
+                self._set_status(f"Sin evaluacion global: ejecuta {self._evaluation_script()}.")
         else:
             self._set_metrics(None)
 
@@ -381,7 +453,10 @@ class App:
             for lbl in self.metric_labels.values():
                 lbl.config(text="--")
             return
-        targets = {key: float(m[key]) for key, _ in METRICS}
+        targets = {key: float(m[key]) for key, _ in METRICS if key in m}
+        for key, _ in METRICS:
+            if key not in targets:
+                self.metric_labels[key].config(text="--")
         self._metric_anim = (targets, time.monotonic())
 
     # ------------------------------------------------------------------ animacion
@@ -405,7 +480,10 @@ class App:
             k = min(1.0, (t - t0) / 0.6)
             ease = 1 - (1 - k) ** 3    # subida con desaceleracion
             for key, val in targets.items():
-                self.metric_labels[key].config(text=f"{val * ease:.3f}")
+                if key == "vascular_density":
+                    self.metric_labels[key].config(text=f"{val * ease * 100:.2f}%")
+                else:
+                    self.metric_labels[key].config(text=f"{val * ease:.3f}")
             if k >= 1.0:
                 self._metric_anim = None
 

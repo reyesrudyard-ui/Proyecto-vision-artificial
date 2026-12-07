@@ -1,0 +1,31 @@
+{
+  "matrix": [
+    [
+      749308,
+      35842
+    ],
+    [
+      21922,
+      100890
+    ]
+  ],
+  "n_images": 4,
+  "images": [
+    "28_training.tif",
+    "29_training.tif",
+    "21_training.tif",
+    "24_training.tif"
+  ],
+  "size": 512,
+  "threshold": 0.5,
+  "model_sha256": "f9eaf75ea1929644bdb0ea25ec7f6250f7097c2906e0b233ed9a1dd0d876bd71",
+  "dataset": "DRIVE",
+  "evaluation": "validation",
+  "region": "FOV",
+  "metrics": {
+    "accuracy": 0.9363805974258834,
+    "precision": 0.7378667758827487,
+    "sensitivity": 0.8214995277334463,
+    "iou": 0.6359121106306806
+  }
+}

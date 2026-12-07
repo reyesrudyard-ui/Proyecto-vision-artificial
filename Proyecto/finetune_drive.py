@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 """Fine-tuning del U-Net entrenado con FIVES (best.pt) sobre DRIVE.
 
 Este script NO modifica retina_unet.py: importa de ahi el modelo, el preprocesado,

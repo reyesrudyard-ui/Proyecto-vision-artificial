@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """U-Net con encoder ResNet34 para segmentacion de vasos retinianos (dataset FIVES).
 
 Estructura esperada del dataset:
@@ -248,6 +247,69 @@ def save_overlay(bgr_small, gt, pred, path: Path):
     plt.close(fig)
 
 
+def file_sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def run_test(model, test_pairs, device, size, out):
+    if not test_pairs:
+        raise ValueError("Conjunto de prueba vacio")
+    # ---- test a resolucion original
+    model.load_state_dict(torch.load(out / "best.pt", map_location=device))
+    model.eval()
+    rows, n_overlay = [], 0
+    cm = np.zeros((2, 2), dtype=np.int64)
+    with torch.no_grad():
+        for o, g in test_pairs:
+            bgr = cv2.imread(str(o), cv2.IMREAD_COLOR)
+            gt_full = read_mask(g, bgr.shape[:2])
+            x = torch.from_numpy(
+                ((np.repeat(preprocess_image(bgr, size)[None].astype(np.float32) / 255.0, 3, 0) - MEAN) / STD)
+            )[None].to(device)
+            prob = torch.sigmoid(model(x).float())[0, 0].cpu().numpy()
+            prob_full = cv2.resize(prob, (bgr.shape[1], bgr.shape[0]), interpolation=cv2.INTER_LINEAR)
+            pred_full = prob_full > 0.5
+            gt = gt_full.astype(bool)
+            cm += np.array([[np.count_nonzero(~gt & ~pred_full), np.count_nonzero(~gt & pred_full)],
+                            [np.count_nonzero(gt & ~pred_full), np.count_nonzero(gt & pred_full)]], dtype=np.int64)
+            m = binary_metrics(pred_full, gt_full)
+            m["image"] = o.name
+            rows.append(m)
+            if n_overlay < 4:
+                save_overlay(cv2.resize(bgr, (size, size)), gt_full, pred_full,
+                             out / f"test_example_{n_overlay + 1}.png")
+                n_overlay += 1
+    keys = ["image", "accuracy", "precision", "sensitivity", "dice", "iou"]
+    with open(out / "test_metrics.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=keys)
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r[k] for k in keys})
+    summary = {}
+    for k in ["accuracy", "precision", "sensitivity", "dice", "iou"]:
+        vals = [r[k] for r in rows]
+        summary[k] = {"mean": float(np.mean(vals)), "std": float(np.std(vals))}
+    (out / "test_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    tn, fp, fn, tp = map(int, cm.ravel())
+    pooled = {"accuracy": (tp + tn) / (tn + fp + fn + tp),
+              "precision": tp / (tp + fp) if tp + fp else 0.0,
+              "recall": tp / (tp + fn) if tp + fn else 0.0,
+              "iou": tp / (tp + fp + fn) if tp + fp + fn else 1.0}
+    result = {"matrix": cm.tolist(), "n_images": len(rows), "threshold": 0.5,
+              "size": size, "metrics": pooled, "model_sha256": file_sha256(out / "best.pt")}
+    (out / "confusion_matrix.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    print("Matriz global (TN FP / FN TP):", cm, flush=True)
+    print("TEST (media +- desv. por imagen):", flush=True)
+    for k, v in summary.items():
+        print(f"  {k:12s} {v['mean']:.4f} +- {v['std']:.4f}", flush=True)
+    print(f"Resultados en {out.resolve()}", flush=True)
+
+
 # ----------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -266,6 +328,7 @@ def main():
     ap.add_argument("--device", default="auto", help="auto | cpu | cuda")
     ap.add_argument("--workers", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--eval_only", action="store_true", help="Evaluar best.pt sin entrenar")
     args = ap.parse_args()
 
     if args.size % 32:
@@ -279,6 +342,17 @@ def main():
     use_amp = device.type == "cuda"
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+
+    if args.eval_only:
+        split = json.loads((out / "split.json").read_text(encoding="utf-8"))
+        size = int(split["args"]["size"])
+        root = Path(args.data_root)
+        pairs = pair_files(root / "test" / "Original", root / "test" / "Ground truth")
+        by_name = {o.name: (o, g) for o, g in pairs}
+        test_pairs = [by_name[name] for name in split["test"]]
+        model = build_model(False, None).to(device)
+        run_test(model, test_pairs, device, size, out)
+        return
 
     # ---- split reproducible
     root = Path(args.data_root)
@@ -345,42 +419,7 @@ def main():
                 break
     save_plots(history, out)
 
-    # ---- test a resolucion original
-    model.load_state_dict(torch.load(out / "best.pt", map_location=device))
-    model.eval()
-    rows, n_overlay = [], 0
-    with torch.no_grad():
-        for o, g in test_pairs:
-            bgr = cv2.imread(str(o), cv2.IMREAD_COLOR)
-            gt_full = read_mask(g, bgr.shape[:2])
-            x = torch.from_numpy(
-                ((np.repeat(preprocess_image(bgr, args.size)[None].astype(np.float32) / 255.0, 3, 0) - MEAN) / STD)
-            )[None].to(device)
-            prob = torch.sigmoid(model(x).float())[0, 0].cpu().numpy()
-            prob_full = cv2.resize(prob, (bgr.shape[1], bgr.shape[0]), interpolation=cv2.INTER_LINEAR)
-            pred_full = prob_full > 0.5
-            m = binary_metrics(pred_full, gt_full)
-            m["image"] = o.name
-            rows.append(m)
-            if n_overlay < 4:
-                save_overlay(cv2.resize(bgr, (args.size, args.size)), gt_full, pred_full,
-                             out / f"test_example_{n_overlay + 1}.png")
-                n_overlay += 1
-    keys = ["image", "accuracy", "precision", "sensitivity", "dice", "iou"]
-    with open(out / "test_metrics.csv", "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=keys)
-        w.writeheader()
-        for r in rows:
-            w.writerow({k: r[k] for k in keys})
-    summary = {}
-    for k in ["accuracy", "precision", "sensitivity", "dice", "iou"]:
-        vals = [r[k] for r in rows]
-        summary[k] = {"mean": float(np.mean(vals)), "std": float(np.std(vals))}
-    (out / "test_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print("TEST (media +- desv. por imagen):", flush=True)
-    for k, v in summary.items():
-        print(f"  {k:12s} {v['mean']:.4f} +- {v['std']:.4f}", flush=True)
-    print(f"Resultados en {out.resolve()}", flush=True)
+    run_test(model, test_pairs, device, args.size, out)
 
 
 if __name__ == "__main__":
